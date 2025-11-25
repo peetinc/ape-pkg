@@ -189,6 +189,301 @@ def notarize_package(pkg_path, options):
     return True
 
 
+def check_binary_signature_status(binary_path):
+    '''
+    Check signature status of a binary using rcodesign.
+
+    Returns one of:
+        'unsigned' - No signature found
+        'signed' - Has valid signature but not notarized
+        'notarized' - Has been notarized (ticket on Apple servers)
+        'stapled' - Has notarization ticket stapled to binary
+    '''
+    if not os.path.exists(binary_path):
+        return 'missing'
+
+    # First, check if there's any signature at all using rcodesign analyze
+    cmd = ['rcodesign', 'analyze', binary_path]
+    retcode, stdout, stderr = run_subprocess(cmd)
+
+    if retcode != 0:
+        # No valid code signature
+        return 'unsigned'
+
+    # Check if there's a signature by looking for code signature info
+    # rcodesign analyze outputs information about the binary
+    if 'Code signature' not in stdout and 'code_signature' not in stdout.lower():
+        return 'unsigned'
+
+    # Try to verify the signature
+    cmd = ['rcodesign', 'verify', binary_path]
+    retcode, stdout, stderr = run_subprocess(cmd)
+
+    if retcode != 0:
+        # Signature verification failed - might be unsigned or invalid
+        if 'unsigned' in stderr.lower() or 'no signature' in stderr.lower():
+            return 'unsigned'
+        return 'unsigned'
+
+    # Binary is signed. Now check for stapled notarization ticket
+    # For .app bundles, check for CodeResources which would indicate stapling
+    if binary_path.endswith('.app'):
+        # Check for stapled ticket in the app bundle
+        staple_ticket_path = os.path.join(
+            binary_path, 'Contents', 'CodeResources')
+        # Also check for notarization ticket
+        ticket_path = os.path.join(
+            binary_path, 'Contents', '_CodeSignature', 'CodeResources')
+
+        # Use rcodesign to check for stapled ticket
+        cmd = ['rcodesign', 'staple', '--check', binary_path]
+        retcode, stdout, stderr = run_subprocess(cmd)
+
+        if retcode == 0:
+            return 'stapled'
+
+    # At this point we know it's signed but not stapled
+    # We can't easily determine if it's been notarized without stapling
+    # from the binary itself, so we assume 'signed' status
+    return 'signed'
+
+
+def get_signature_level(status):
+    '''Convert signature status to numeric level for comparison'''
+    levels = {
+        'missing': -1,
+        'unsigned': 0,
+        'signed': 1,
+        'notarized': 2,
+        'stapled': 3
+    }
+    return levels.get(status, 0)
+
+
+def get_mode_level(mode):
+    '''Convert mode string to numeric level'''
+    levels = {
+        'sign': 1,
+        'sign+notarize': 2,
+        'sign+notarize+staple': 3
+    }
+    return levels.get(mode, 1)
+
+
+def sign_binary(binary_path, p12_file, p12_password, quiet=False):
+    '''
+    Sign a binary using rcodesign.
+
+    Args:
+        binary_path: Path to the binary or .app bundle to sign
+        p12_file: Path to PKCS#12 certificate file
+        p12_password: Password for the p12 file
+        quiet: Suppress output messages
+
+    Returns:
+        True on success, raises BuildError on failure
+    '''
+    display("Signing binary: %s" % os.path.basename(binary_path), quiet)
+
+    # For .app bundles, sign in place
+    # For standalone binaries, also sign in place
+    cmd = ['rcodesign', 'sign',
+           '--p12-file', p12_file,
+           '--p12-password', p12_password,
+           binary_path]
+
+    retcode, stdout, stderr = run_subprocess(cmd)
+
+    if retcode:
+        raise BuildError(
+            f"Failed to sign binary {binary_path}: {stderr}")
+
+    display("  Signed successfully", quiet)
+    return True
+
+
+def notarize_binary(binary_path, api_issuer, api_key, staple=False, quiet=False):
+    '''
+    Notarize a binary using rcodesign.
+
+    Args:
+        binary_path: Path to the binary or .app bundle to notarize
+        api_issuer: App Store Connect API Issuer ID
+        api_key: App Store Connect API Key ID
+        staple: Whether to staple the notarization ticket (only works for .app)
+        quiet: Suppress output messages
+
+    Returns:
+        True on success, raises BuildError on failure
+
+    Note:
+        Stapling only works for .app bundles. For standalone Mach-O executables,
+        notarization will succeed but stapling will be skipped with a warning.
+    '''
+    display("Notarizing binary: %s" % os.path.basename(binary_path), quiet)
+
+    cmd = ['rcodesign', 'notary-submit',
+           '--api-issuer', api_issuer,
+           '--api-key', api_key]
+
+    # Only staple .app bundles - standalone binaries can't have tickets stapled
+    can_staple = binary_path.endswith('.app')
+
+    if staple and can_staple:
+        cmd.append('--staple')
+    elif staple and not can_staple:
+        display("  Warning: Cannot staple non-.app binary, will notarize only", quiet)
+
+    cmd.append(binary_path)
+
+    retcode, stdout, stderr = run_subprocess(cmd)
+
+    if retcode:
+        raise BuildError(
+            f"Failed to notarize binary {binary_path}: {stderr}")
+
+    if staple and can_staple:
+        display("  Notarized and stapled successfully", quiet)
+    else:
+        display("  Notarized successfully", quiet)
+
+    return True
+
+
+def process_binaries(payload_path, build_info, options):
+    '''
+    Process binaries for signing, notarization, and stapling.
+
+    Args:
+        payload_path: Path to the payload directory
+        build_info: Build info dictionary (may contain binary_signing config)
+        options: CLI options object
+
+    Returns:
+        True on success, raises BuildError on failure
+    '''
+    # Get binary_signing config from build_info
+    bs_config = build_info.get('binary_signing', {})
+
+    # Merge CLI options with config (CLI takes precedence)
+    default_mode = options.binary_mode or bs_config.get('default_mode', 'sign')
+    p12_file = options.binary_p12_file or bs_config.get('p12_file')
+    p12_password_env = options.binary_p12_password_env or bs_config.get(
+        'p12_password_env', 'BINARY_P12_PASSWORD')
+    api_issuer = options.api_issuer or bs_config.get('api_issuer')
+    api_key = options.api_key or bs_config.get('api_key')
+    skip_signed = bs_config.get('skip_signed', True)
+    force = options.force_resign or bs_config.get('force', False)
+
+    # Get list of binaries to process
+    binaries = bs_config.get('binaries', {})
+
+    if not binaries:
+        display("No binaries configured for signing", options.quiet)
+        return True
+
+    # Validate required credentials
+    if not p12_file:
+        raise BuildError(
+            "Binary signing requires p12_file (via --binary-p12-file or build-info)")
+
+    # Get password from environment
+    p12_password = os.environ.get(p12_password_env)
+    if not p12_password:
+        raise BuildError(
+            f"Environment variable {p12_password_env} not set for binary signing")
+
+    # Check if notarization credentials are needed
+    needs_notarization = any(
+        binaries.get(b, {}).get('mode', default_mode) in ['sign+notarize', 'sign+notarize+staple']
+        for b in binaries
+    ) or default_mode in ['sign+notarize', 'sign+notarize+staple']
+
+    if needs_notarization and (not api_issuer or not api_key):
+        raise BuildError(
+            "Binary notarization requires api_issuer and api_key "
+            "(via --api-issuer/--api-key or build-info)")
+
+    display("Processing %d binaries..." % len(binaries), options.quiet)
+
+    # Process each binary
+    for rel_path, bin_config in binaries.items():
+        # Construct full path
+        full_path = os.path.join(payload_path, rel_path)
+
+        # Get mode for this binary (per-binary config overrides default)
+        mode = bin_config.get('mode', default_mode)
+
+        # Get per-binary certificate override
+        bin_p12_file = bin_config.get('p12_file', p12_file)
+        bin_p12_password_env = bin_config.get('p12_password_env', p12_password_env)
+        bin_p12_password = os.environ.get(bin_p12_password_env)
+
+        if bin_p12_password_env != p12_password_env and not bin_p12_password:
+            raise BuildError(
+                f"Environment variable {bin_p12_password_env} not set for {rel_path}")
+
+        if not bin_p12_password:
+            bin_p12_password = p12_password
+
+        # Check if binary exists
+        if not os.path.exists(full_path):
+            raise BuildError(f"Binary not found: {full_path}")
+
+        # Check current signature status
+        current_status = check_binary_signature_status(full_path)
+        current_level = get_signature_level(current_status)
+        required_level = get_mode_level(mode)
+
+        display("  %s: current=%s, required=%s" % (
+            rel_path, current_status, mode), options.quiet)
+
+        # Determine what operations to perform
+        if force:
+            # Force mode: always perform all operations up to required level
+            needs_sign = required_level >= 1
+            needs_notarize = required_level >= 2
+            needs_staple = required_level >= 3
+        elif skip_signed:
+            # Skip operations already completed
+            needs_sign = current_level < 1 and required_level >= 1
+            needs_notarize = current_level < 2 and required_level >= 2
+            needs_staple = current_level < 3 and required_level >= 3
+        else:
+            # Default: perform all required operations
+            needs_sign = required_level >= 1
+            needs_notarize = required_level >= 2
+            needs_staple = required_level >= 3
+
+        # Perform operations
+        if needs_sign:
+            sign_binary(full_path, bin_p12_file, bin_p12_password, options.quiet)
+
+        if needs_notarize:
+            # Staple is combined with notarize in rcodesign
+            notarize_binary(
+                full_path, api_issuer, api_key,
+                staple=needs_staple,
+                quiet=options.quiet)
+        elif needs_staple:
+            # Need to staple without re-notarizing
+            # This shouldn't happen in normal flow, but handle it
+            if full_path.endswith('.app'):
+                cmd = ['rcodesign', 'staple', full_path]
+                retcode, stdout, stderr = run_subprocess(cmd)
+                if retcode:
+                    raise BuildError(f"Failed to staple {full_path}: {stderr}")
+                display("  Stapled successfully", options.quiet)
+            else:
+                display("  Warning: Cannot staple non-.app binary", options.quiet)
+
+        if not needs_sign and not needs_notarize and not needs_staple:
+            display("  Skipped (already at required level)", options.quiet)
+
+    display("Binary signing complete", options.quiet)
+    return True
+
+
 def readPlistFromString(data):
     '''Wrapper for the differences between Python 2 and Python 3's plistlib'''
     try:
@@ -258,6 +553,46 @@ def validate_build_info_keys(build_info, file_path):
                 print('ERROR: Legal values are: %s' % valid_values[key],
                       file=sys.stderr)
                 return False
+
+    # Validate binary_signing section if present
+    if 'binary_signing' in build_info:
+        bs = build_info['binary_signing']
+        if not isinstance(bs, dict):
+            print("ERROR: %s key 'binary_signing' must be a dictionary"
+                  % file_path, file=sys.stderr)
+            return False
+
+        valid_modes = ['sign', 'sign+notarize', 'sign+notarize+staple']
+        if 'default_mode' in bs and bs['default_mode'] not in valid_modes:
+            print("ERROR: %s binary_signing 'default_mode' has illegal value: %s"
+                  % (file_path, repr(bs['default_mode'])), file=sys.stderr)
+            print('ERROR: Legal values are: %s' % valid_modes, file=sys.stderr)
+            return False
+
+        for bool_key in ['skip_signed', 'force']:
+            if bool_key in bs and bs[bool_key] not in [True, False]:
+                print("ERROR: %s binary_signing '%s' must be boolean"
+                      % (file_path, bool_key), file=sys.stderr)
+                return False
+
+        if 'binaries' in bs:
+            if not isinstance(bs['binaries'], dict):
+                print("ERROR: %s binary_signing 'binaries' must be a dictionary"
+                      % file_path, file=sys.stderr)
+                return False
+
+            for bin_path, bin_config in bs['binaries'].items():
+                if not isinstance(bin_config, dict):
+                    print("ERROR: %s binary_signing entry '%s' must be a dictionary"
+                          % (file_path, bin_path), file=sys.stderr)
+                    return False
+                if 'mode' in bin_config and bin_config['mode'] not in valid_modes:
+                    print("ERROR: %s binary '%s' has illegal mode: %s"
+                          % (file_path, bin_path, repr(bin_config['mode'])),
+                          file=sys.stderr)
+                    print('ERROR: Legal values are: %s' % valid_modes, file=sys.stderr)
+                    return False
+
     return True
 
 
@@ -323,6 +658,7 @@ def get_build_info(project_dir, options):
         'compression',
         'min-os-version',
         'large-payload',
+        'binary_signing',
     ]
     build_file = os.path.join(project_dir, BUILD_INFO_FILE)
     file_type = None
@@ -1071,6 +1407,23 @@ def build(project_dir, options):
 
         add_project_subdirs(build_info)
 
+        # Process binary signing before building package
+        # Binary signing must happen before cpio archive creation
+        should_sign_binaries = (
+            options.sign_binaries or
+            options.sign_binaries_only or
+            'binary_signing' in build_info
+        )
+
+        if should_sign_binaries and build_info['payload']:
+            display("Processing binary signing...", options.quiet)
+            process_binaries(build_info['payload'], build_info, options)
+
+            # If sign-binaries-only, exit without building package
+            if options.sign_binaries_only:
+                display("Binary signing complete (--sign-binaries-only)", options.quiet)
+                return 0
+
         # Remove pre-existing pkg
         outputname = os.path.join(build_info['build_dir'], build_info['name'])
         if os.path.exists(outputname):
@@ -1505,6 +1858,22 @@ def main():
     parser.add_option('--import', dest='import_pkg',
                       help='Import an existing flat package and create a project '
                            'directory from it.')
+    parser.add_option('--sign-binaries', action='store_true',
+                      help='Sign binaries in payload during build. Uses binary_signing '
+                           'config from build-info or CLI options.')
+    parser.add_option('--sign-binaries-only', action='store_true',
+                      help='Sign binaries in payload and exit without building package.')
+    parser.add_option('--force-resign', action='store_true',
+                      help='Force re-signing binaries even if already signed.')
+    parser.add_option('--binary-p12-file',
+                      help='Path to PKCS#12 (.p12) certificate for binary signing. '
+                           'Use Developer ID Application certificate.')
+    parser.add_option('--binary-p12-password-env',
+                      help='Environment variable containing binary signing p12 password. '
+                           'Defaults to BINARY_P12_PASSWORD.')
+    parser.add_option('--binary-mode',
+                      help='Default mode for binary signing: sign, sign+notarize, '
+                           'or sign+notarize+staple.')
 
     options, arguments = parser.parse_args()
 
@@ -1550,13 +1919,23 @@ def main():
             print("See: https://github.com/indygreg/apple-platform-rs", file=sys.stderr)
             sys.exit(-1)
 
-    # Check for required dependencies
-    if not options.create and not options.sync:
-        if not check_dependencies():
+    # Validate binary signing options
+    if options.binary_mode:
+        valid_modes = ['sign', 'sign+notarize', 'sign+notarize+staple']
+        if options.binary_mode not in valid_modes:
+            print("ERROR: --binary-mode must be one of: %s" % ', '.join(valid_modes),
+                  file=sys.stderr)
             sys.exit(-1)
 
+    # Check for required dependencies
+    if not options.create and not options.sync:
+        # For --sign-binaries-only, we only need rcodesign, not build tools
+        if not options.sign_binaries_only:
+            if not check_dependencies():
+                sys.exit(-1)
+
         # Check for rcodesign if signing requested
-        if options.sign:
+        if options.sign or options.sign_binaries or options.sign_binaries_only:
             if not check_rcodesign():
                 sys.exit(-1)
 
